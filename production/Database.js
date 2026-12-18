@@ -40,12 +40,13 @@
  *    call invalidateSheetCache_ itself. clearAllData in SeedData.gs is the
  *    only such place and it does.
  *
- * 2. BATCHED updateRowFields_. It used to issue one setValue per field —
- *    updateExpense passes 5 fields, updateSale 13, so a single logical
- *    update cost 5 or 13 round trips. It now reads the affected column
- *    span once, patches it in memory and writes it back once: 2 calls
- *    regardless of field count. A single-field update still uses one
- *    setValue, because 1 beats 2.
+ * 2. BATCHED updateRowFields_ & batchUpdateRowsFields_. It used to issue
+ *    one setValue per field — updateExpense passes 5 fields, updateSale 13,
+ *    so a single logical update cost 5 or 13 round trips. It now reads the
+ *    affected column span once, patches it in memory and writes it back
+ *    once: 2 calls regardless of field count. Multi-row updates (e.g.
+ *    PRODUCTS stock updates in completeSale) batch per target column into a
+ *    single read+write and a single cache invalidation.
  * ---------------------------------------------------------------------
  */
 
@@ -207,7 +208,9 @@ function invalidateSheetCache_(sheetKey) {
     delete SHEET_ROW_CACHE_[sheetKey];
     delete SHEET_HEADER_CACHE_[sheetKey];
     delete SHEET_RAWHEADER_CACHE_[sheetKey];
-    try { CacheService.getScriptCache().remove(crossRequestCacheKey_(sheetKey)); } catch (e) {}
+    if (CROSS_REQUEST_CACHE_SHEETS_[sheetKey] || COMPRESSED_CACHE_SHEETS_[sheetKey]) {
+      try { CacheService.getScriptCache().remove(crossRequestCacheKey_(sheetKey)); } catch (e) {}
+    }
     invalidateDerivedCachesForSheet_(sheetKey);
   } else {
     SHEET_ROW_CACHE_ = {};
@@ -493,6 +496,60 @@ function updateRowFields_(sheetKey, rowIndex, fields) {
   targets.forEach(function (t) { row[t.col - minCol] = t.value; });
   try {
     range.setValues([row]);
+  } finally {
+    invalidateSheetCache_(sheetKey);
+  }
+}
+
+/**
+ * Updates specific fields across multiple rows of the same sheet in minimal
+ * Sheets API calls (per-column read/patch/write when >= 3 rows) and
+ * invalidates the sheet cache once at the end.
+ *
+ * rowUpdates = [{ rowIndex: number, fields: { [header]: value } }, ...]
+ */
+function batchUpdateRowsFields_(sheetKey, rowUpdates) {
+  const list = Array.isArray(rowUpdates) ? rowUpdates.filter(function (u) {
+    return u && Number(u.rowIndex) >= 2 && u.fields && Object.keys(u.fields).length > 0;
+  }) : [];
+  if (!list.length) return;
+  if (list.length <= 2) {
+    list.forEach(function (u) { updateRowFields_(sheetKey, u.rowIndex, u.fields); });
+    return;
+  }
+
+  const sheet = getSheet_(sheetKey);
+  const headers = getSheetHeaders_(sheetKey);
+  const byCol = {};
+  list.forEach(function (u) {
+    const rowIdx = Number(u.rowIndex);
+    Object.keys(u.fields).forEach(function (key) {
+      const colIndex = headers.indexOf(key);
+      if (colIndex === -1) return;
+      if (!byCol[colIndex]) byCol[colIndex] = { colIndex: colIndex, minRow: rowIdx, maxRow: rowIdx, patches: {} };
+      const bucket = byCol[colIndex];
+      if (rowIdx < bucket.minRow) bucket.minRow = rowIdx;
+      if (rowIdx > bucket.maxRow) bucket.maxRow = rowIdx;
+      bucket.patches[rowIdx] = normalizeSheetValueForWrite_(sheetKey, key, u.fields[key]);
+    });
+  });
+
+  const colKeys = Object.keys(byCol);
+  if (!colKeys.length) return;
+  try {
+    colKeys.forEach(function (ck) {
+      const bucket = byCol[ck];
+      const numRows = bucket.maxRow - bucket.minRow + 1;
+      const range = sheet.getRange(bucket.minRow, bucket.colIndex + 1, numRows, 1);
+      const colValues = range.getValues();
+      Object.keys(bucket.patches).forEach(function (rStr) {
+        const offset = Number(rStr) - bucket.minRow;
+        if (offset >= 0 && offset < colValues.length) {
+          colValues[offset][0] = bucket.patches[rStr];
+        }
+      });
+      range.setValues(colValues);
+    });
   } finally {
     invalidateSheetCache_(sheetKey);
   }

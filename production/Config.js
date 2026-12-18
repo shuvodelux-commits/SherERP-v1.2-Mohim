@@ -855,7 +855,7 @@ const CONFIG = {
       // old and new rows, same ID+Name pairing every other module uses —
       // Bank Account ID/Name, Category ID/Name, etc.).
       "Person ID",
-],
+    ],
     // Master data for the Business Finance module's Person dropdown (who an
     // Owner Investment/Withdrawal or Loan Received/Repayment is with). Same
     // shape as other master-data tables: unique name, phone/description,
@@ -1164,5 +1164,5 @@ const CONFIG = {
     "POS Multi Payment Enabled": "false",
   },
 
-  LOCK_TIMEOUT_MS: 15000,
+  LOCK_TIMEOUT_MS: 30000,
 };

@@ -23,6 +23,20 @@
  */
 
 /**
+ * Acquires the script lock with a clean, user-friendly error message instead
+ * of an uncaught Apps Script lock exception.
+ */
+function acquireScriptLock_(lock, timeoutMs) {
+  const waitMs = Number(timeoutMs) || CONFIG.LOCK_TIMEOUT_MS || 30000;
+  try {
+    lock.waitLock(waitMs);
+    return true;
+  } catch (err) {
+    throw new Error('Server is busy finishing another transaction. Please try again in a few seconds.');
+  }
+}
+
+/**
  * Generates the next sequential ID for a CONFIG.ID_PREFIX key, e.g.
  * generateId_('PURCHASES') -> 'PUR-000001', then 'PUR-000002', etc.
  *
@@ -94,6 +108,51 @@ function generateId_(idKey) {
   if (!Number.isSafeInteger(next)) throw new Error('ID counter exhausted its safe integer range: ' + idKey);
   props.setProperty(propKey, String(next));
   return prefix + '-' + String(next).padStart(CONFIG.ID_PAD_LENGTH, '0');
+}
+
+/**
+ * Allocates `count` sequential IDs in a single PropertiesService read+write.
+ * Caller must hold the script lock (same contract as generateId_).
+ */
+function generateIdBatch_(idKey, count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (!n) return [];
+  if (n === 1) return [generateId_(idKey)];
+
+  const prefix = CONFIG.ID_PREFIX[idKey];
+  if (!prefix) throw new Error('Unknown ID key: ' + idKey);
+
+  const props = PropertiesService.getDocumentProperties();
+  const propKey = 'ID_COUNTER_' + idKey;
+  let current = Number(props.getProperty(propKey) || '0');
+  if (!Number.isFinite(current) || current < 0 || !Number.isInteger(current)) current = 0;
+
+  const verified = generateId_._sheetFloorVerified || (generateId_._sheetFloorVerified = {});
+  if (!verified[idKey] && CONFIG.HEADERS[idKey]) {
+    const sheet = getSheet_(idKey);
+    const lastRow = sheet.getLastRow();
+    let maxExisting = current;
+    if (lastRow > 1) {
+      const idValues = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      idValues.forEach(function (cell) {
+        const id = String(cell[0] || '');
+        if (id.indexOf(prefix + '-') !== 0) return;
+        const parsed = parseInt(id.slice(prefix.length + 1), 10);
+        if (!isNaN(parsed) && parsed > maxExisting) maxExisting = parsed;
+      });
+    }
+    current = maxExisting;
+    verified[idKey] = true;
+  }
+
+  const last = current + n;
+  if (!Number.isSafeInteger(last)) throw new Error('ID counter exhausted its safe integer range: ' + idKey);
+  props.setProperty(propKey, String(last));
+  const ids = [];
+  for (let i = 1; i <= n; i++) {
+    ids.push(prefix + '-' + String(current + i).padStart(CONFIG.ID_PAD_LENGTH, '0'));
+  }
+  return ids;
 }
 
 /** Escapes HTML-significant characters so user text is safe to render back into a page. */
