@@ -475,6 +475,12 @@
     font-weight: 600;
   }
 
+  body.pos-v2-active #page-pos #posFormError {
+    margin-top: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
   body.pos-v2-active #page-pos .pos-checkout-actions {
     display: grid;
     grid-template-columns: minmax(0, .7fr) minmax(0, 1.3fr);
@@ -707,11 +713,12 @@
     }
 
     body.pos-v2-active #page-pos[data-pos-v2-tab-state="customer"] .pos-checkout-summary,
+    body.pos-v2-active #page-pos[data-pos-v2-tab-state="customer"] #posFormError,
     body.pos-v2-active #page-pos[data-pos-v2-tab-state="customer"] .pos-checkout-actions {
       display: none !important;
     }
 
-    body.pos-v2-active #page-pos[data-pos-v2-tab-state="payment"] .pos-customer-section > :not(.pos-checkout-summary):not(.pos-checkout-actions) {
+    body.pos-v2-active #page-pos[data-pos-v2-tab-state="payment"] .pos-customer-section > :not(.pos-checkout-summary):not(#posFormError):not(.pos-checkout-actions) {
       display: none !important;
     }
 
@@ -1444,10 +1451,12 @@
     var page = document.getElementById('page-pos');
     var cart = page && page.querySelector('.pos-cart-section');
     var summary = page && page.querySelector('.pos-checkout-summary');
+    var formError = page && page.querySelector('#posFormError');
     var actions = page && page.querySelector('.pos-checkout-actions');
     if (!cart || !summary || !actions) return null;
 
     var summaryAnchor = cart.querySelector('.pos-v2-checkout-anchor[data-for="summary"]');
+    var formErrorAnchor = cart.querySelector('.pos-v2-checkout-anchor[data-for="formError"]');
     var actionsAnchor = cart.querySelector('.pos-v2-checkout-anchor[data-for="actions"]');
     if (!summaryAnchor) {
       summaryAnchor = document.createElement('span');
@@ -1456,6 +1465,14 @@
       summaryAnchor.hidden = true;
       cart.insertBefore(summaryAnchor, summary);
     }
+    if (formError && !formErrorAnchor) {
+      formErrorAnchor = document.createElement('span');
+      formErrorAnchor.className = 'pos-v2-checkout-anchor';
+      formErrorAnchor.dataset.for = 'formError';
+      formErrorAnchor.hidden = true;
+      if (formError.parentNode === cart) cart.insertBefore(formErrorAnchor, formError);
+      else cart.appendChild(formErrorAnchor);
+    }
     if (!actionsAnchor) {
       actionsAnchor = document.createElement('span');
       actionsAnchor.className = 'pos-v2-checkout-anchor';
@@ -1463,7 +1480,15 @@
       actionsAnchor.hidden = true;
       cart.insertBefore(actionsAnchor, actions);
     }
-    return { cart: cart, summary: summary, actions: actions, summaryAnchor: summaryAnchor, actionsAnchor: actionsAnchor };
+    return {
+      cart: cart,
+      summary: summary,
+      formError: formError,
+      actions: actions,
+      summaryAnchor: summaryAnchor,
+      formErrorAnchor: formErrorAnchor,
+      actionsAnchor: actionsAnchor
+    };
   }
 
   var posV2CartReorderObserver_ = null;
@@ -2030,6 +2055,7 @@
 
     if (active) {
       customer.appendChild(refs.summary);
+      if (refs.formError) customer.appendChild(refs.formError);
       customer.appendChild(refs.actions);
       posV2EnsureTabs_();
       posV2SelectTab_(page.getAttribute('data-pos-v2-tab-state') || 'cart');
@@ -2045,6 +2071,7 @@
       if (posV2CartReorderObserver_) posV2CartReorderObserver_.disconnect();
       posV2CartReorderList_ = null;
       refs.cart.insertBefore(refs.summary, refs.summaryAnchor);
+      if (refs.formError && refs.formErrorAnchor) refs.cart.insertBefore(refs.formError, refs.formErrorAnchor);
       refs.cart.insertBefore(refs.actions, refs.actionsAnchor);
       page.removeAttribute('data-pos-v2-tab-state');
     }

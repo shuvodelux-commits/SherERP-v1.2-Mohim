@@ -1,0 +1,556 @@
+<!--
+  Global ERP Reliability, Action Audio Alerts, and POS Auto-Draft Safety Net.
+  Included right after javascript.html in index.html so it enhances every
+  module's serverCall() and showToast() without duplicating page logic.
+-->
+<style>
+  #soundToggleBtn.is-muted {
+    opacity: 0.55;
+  }
+  .pos-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #f59e0b;
+    background: #fffbeb;
+    color: #92400e;
+    font-size: 12.5px;
+  }
+  .pos-recovery-banner-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+</style>
+
+<script>
+(function () {
+  var SOUND_PREF_KEY = 'sherErp_action_sound_enabled_v1';
+  var POS_BACKUP_KEY = 'sherErp_pos_unsaved_backup_v1';
+  var POS_SALE_TIMEOUT_MS = 55000;
+  var WRITE_TIMEOUT_MS = 90000;
+
+  // =========================================================================
+  // 1. Web Audio API Action Sound Engine (Success chime + Error alert)
+  // =========================================================================
+  var audioCtx_ = null;
+  var soundEnabled_ = true;
+  var lastSoundKey_ = '';
+  var lastSoundAt_ = 0;
+
+  try {
+    var savedPref = localStorage.getItem(SOUND_PREF_KEY);
+    if (savedPref === 'false') soundEnabled_ = false;
+  } catch (e) {}
+
+  function getAudioContext_() {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!audioCtx_) {
+      try { audioCtx_ = new Ctx(); } catch (e) { return null; }
+    }
+    if (audioCtx_ && audioCtx_.state === 'suspended') {
+      try { audioCtx_.resume(); } catch (e) {}
+    }
+    return audioCtx_;
+  }
+
+  function unlockAudio_() {
+    var ctx = getAudioContext_();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      try { ctx.resume(); } catch (e) {}
+    }
+  }
+
+  // Unlock AudioContext on user gesture so delayed 5-40s Apps Script responses
+  // always play cleanly without browser autoplay blocking.
+  ['pointerdown', 'keydown', 'touchstart', 'click'].forEach(function (ev) {
+    document.addEventListener(ev, unlockAudio_, { passive: true, capture: true });
+  });
+
+  function scheduleTone_(ctx, freq, startOffset, duration, type, peakGain) {
+    var now = ctx.currentTime + startOffset;
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(peakGain, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  }
+
+  function playActionSound_(kind, force) {
+    if (!soundEnabled_ && !force) return;
+    var type = kind === 'error' ? 'error' : 'success';
+    var nowMs = Date.now();
+    if (!force && lastSoundKey_ === type && (nowMs - lastSoundAt_) < 450) return;
+    lastSoundKey_ = type;
+    lastSoundAt_ = nowMs;
+
+    var ctx = getAudioContext_();
+    if (!ctx) return;
+    try {
+      if (type === 'success') {
+        // Bright ascending 2-note confirmation chime (C6 -> E6)
+        scheduleTone_(ctx, 1046.5, 0.00, 0.13, 'triangle', 0.22);
+        scheduleTone_(ctx, 1318.5, 0.11, 0.20, 'triangle', 0.24);
+      } else {
+        // Distinct low descending 2-pulse alert tone (330Hz -> 220Hz)
+        scheduleTone_(ctx, 330, 0.00, 0.15, 'sawtooth', 0.15);
+        scheduleTone_(ctx, 220, 0.17, 0.22, 'sawtooth', 0.17);
+      }
+    } catch (e) {}
+  }
+
+  window.playActionSound = playActionSound_;
+
+  function renderSoundToggleBtn_() {
+    var btn = document.getElementById('soundToggleBtn');
+    if (!btn) return;
+    btn.classList.toggle('is-muted', !soundEnabled_);
+    btn.setAttribute('aria-pressed', soundEnabled_ ? 'true' : 'false');
+    btn.title = soundEnabled_
+      ? 'Action sounds: On (click to mute)'
+      : 'Action sounds: Muted (click to enable)';
+    btn.innerHTML = soundEnabled_
+      ? '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M23 9l-6 6M17 9l6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    renderSoundToggleBtn_();
+    var btn = document.getElementById('soundToggleBtn');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        soundEnabled_ = !soundEnabled_;
+        try { localStorage.setItem(SOUND_PREF_KEY, soundEnabled_ ? 'true' : 'false'); } catch (e) {}
+        renderSoundToggleBtn_();
+        if (soundEnabled_) playActionSound_('success', true);
+      });
+    }
+    checkPosLocalRecoveryBanner_();
+  });
+
+  // =========================================================================
+  // 2. Enhance showToast: play success/error sound + longer error display
+  // =========================================================================
+  var origShowToast_ = typeof window.showToast === 'function' ? window.showToast : null;
+  var customToastTimer_ = null;
+  if (origShowToast_) {
+    window.showToast = function (message, type) {
+      if (type === 'success') playActionSound_('success');
+      else if (type === 'error') playActionSound_('error');
+      origShowToast_(message, type);
+      if (type === 'error') {
+        var el = document.getElementById('toast');
+        if (el) {
+          if (typeof toastTimer !== 'undefined') clearTimeout(toastTimer);
+          clearTimeout(customToastTimer_);
+          customToastTimer_ = setTimeout(function () { el.hidden = true; }, 6500);
+        }
+      }
+    };
+  }
+
+  // =========================================================================
+  // 3. Operation classification & transient error detection
+  // =========================================================================
+  var READ_ONLY_PREFIXES = [
+    'get', 'search', 'find', 'list', 'preview', 'check', 'verify', 'load', 'fetch'
+  ];
+
+  function isReadOnlyRpc_(fnName) {
+    var name = String(fnName || '');
+    for (var i = 0; i < READ_ONLY_PREFIXES.length; i++) {
+      if (name.indexOf(READ_ONLY_PREFIXES[i]) === 0) return true;
+    }
+    return false;
+  }
+
+  function isLockBusyError_(err) {
+    var msg = String((err && err.message) || err || '').toLowerCase();
+    return msg.indexOf('lock timeout') !== -1 ||
+      msg.indexOf('another process was holding the lock') !== -1 ||
+      msg.indexOf('server is busy') !== -1;
+  }
+
+  function isTransientError_(err) {
+    var msg = String((err && err.message) || err || '').toLowerCase();
+    return isLockBusyError_(err) ||
+      msg.indexOf('returned nothing') !== -1 ||
+      msg.indexOf('timed out') !== -1 ||
+      msg.indexOf('timeout') !== -1 ||
+      msg.indexOf('exceeded maximum execution time') !== -1 ||
+      msg.indexOf('service invoked too many times') !== -1 ||
+      msg.indexOf('server error occurred') !== -1 ||
+      msg.indexOf('network') !== -1 ||
+      msg.indexOf('connection') !== -1 ||
+      msg.indexOf('failed to fetch') !== -1 ||
+      msg.indexOf('offline') !== -1 ||
+      msg.indexOf('script error') !== -1 ||
+      msg.indexOf('temporary') !== -1;
+  }
+
+  function delayMs_(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function generateStableOpId_(prefix) {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return prefix + '-' + window.crypto.randomUUID();
+    }
+    if (window.crypto && window.crypto.getRandomValues) {
+      var bytes = new Uint8Array(12);
+      window.crypto.getRandomValues(bytes);
+      return prefix + '-' + Array.prototype.map.call(bytes, function (n) {
+        return n.toString(16).padStart(2, '0');
+      }).join('');
+    }
+    return prefix + '-' + String(Date.now()) + '-' + String(Math.floor(Math.random() * 1e9));
+  }
+
+  function payloadHasOperationId_(args) {
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i];
+      if (a && typeof a === 'object' && typeof a.operationId === 'string' && a.operationId.length >= 12) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // =========================================================================
+  // 4. POS Sale Idempotency, Local Backup, and Auto-Draft Safety Net
+  // =========================================================================
+  var posLegacyAttemptFingerprint_ = '';
+  var posLegacyAttemptOpId_ = '';
+  var lastAutoSavedDraft_ = null;
+
+  function posPayloadFingerprint_(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    var copy = Object.assign({}, payload);
+    delete copy.operationId;
+    try { return JSON.stringify(copy); } catch (e) { return ''; }
+  }
+
+  function ensurePosSaleOperationId_(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    if (typeof payload.operationId === 'string' && /^[A-Za-z0-9_-]{12,100}$/.test(payload.operationId)) {
+      return payload.operationId;
+    }
+    var fp = posPayloadFingerprint_(payload);
+    if (!fp || fp !== posLegacyAttemptFingerprint_ || !posLegacyAttemptOpId_) {
+      posLegacyAttemptFingerprint_ = fp;
+      posLegacyAttemptOpId_ = generateStableOpId_('pos');
+    }
+    payload.operationId = posLegacyAttemptOpId_;
+    return payload.operationId;
+  }
+
+  function savePosLocalBackup_(draftPayload, reason) {
+    if (!draftPayload || !draftPayload.items || !draftPayload.items.length) return;
+    try {
+      localStorage.setItem(POS_BACKUP_KEY, JSON.stringify({
+        savedAt: new Date().toISOString(),
+        reason: reason || 'Incomplete POS sale',
+        draftPayload: draftPayload
+      }));
+    } catch (e) {}
+  }
+
+  function clearPosLocalBackup_() {
+    try { localStorage.removeItem(POS_BACKUP_KEY); } catch (e) {}
+    var banner = document.getElementById('posLocalRecoveryBanner');
+    if (banner) banner.remove();
+  }
+
+  function checkPosLocalRecoveryBanner_() {
+    var raw = null;
+    try { raw = localStorage.getItem(POS_BACKUP_KEY); } catch (e) {}
+    if (!raw) return;
+    var parsed = null;
+    try { parsed = JSON.parse(raw); } catch (e) { clearPosLocalBackup_(); return; }
+    if (!parsed || !parsed.draftPayload || !parsed.draftPayload.items || !parsed.draftPayload.items.length) {
+      clearPosLocalBackup_();
+      return;
+    }
+    var host = document.querySelector('#page-pos .pos-cart-section') || document.getElementById('page-pos');
+    if (!host || document.getElementById('posLocalRecoveryBanner')) return;
+    var banner = document.createElement('div');
+    banner.id = 'posLocalRecoveryBanner';
+    banner.className = 'pos-recovery-banner';
+    var itemCount = parsed.draftPayload.items.length;
+    var custLabel = parsed.draftPayload.customerName || 'Walk-in';
+    banner.innerHTML =
+      '<div><strong>Unsaved POS cart backup found</strong> (' +
+      escapeHtml(custLabel) + ', ' + itemCount + ' item' + (itemCount === 1 ? '' : 's') +
+      '). Save it to Drafts so you don\'t re-enter it.</div>' +
+      '<div class="pos-recovery-banner-actions">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="posRecoverySaveDraftBtn">Save as Draft</button>' +
+      '<button type="button" class="btn btn-sm" id="posRecoveryDismissBtn">Dismiss</button>' +
+      '</div>';
+    host.insertBefore(banner, host.firstChild);
+
+    document.getElementById('posRecoveryDismissBtn').addEventListener('click', function () {
+      clearPosLocalBackup_();
+    });
+    document.getElementById('posRecoverySaveDraftBtn').addEventListener('click', function () {
+      if (typeof authToken === 'undefined' || !authToken) {
+        if (typeof showToast === 'function') showToast('Please sign in first.', 'error');
+        return;
+      }
+      var dp = Object.assign({}, parsed.draftPayload);
+      dp.notes = (dp.notes ? (dp.notes + ' — ') : '') + 'Recovered from browser backup';
+      withLoader(rawServerCall_('saveSalesDraft', [authToken, dp], WRITE_TIMEOUT_MS)).then(function (res) {
+        clearPosLocalBackup_();
+        if (typeof showToast === 'function') {
+          showToast('Recovered cart saved as Draft ' + (res && res.draftNo ? res.draftNo : ''), 'success');
+        }
+        if (typeof posLoadRecentDrafts_ === 'function') posLoadRecentDrafts_();
+      }).catch(function (err) {
+        if (typeof showToast === 'function') {
+          showToast('Could not save recovered draft: ' + (err && err.message || err), 'error');
+        }
+      });
+    });
+  }
+
+  function autoSavePosToDraft_(token, reasonText, fp) {
+    if (typeof posBuildDraftPayload_ !== 'function' || typeof posState === 'undefined' || !posState.cart || !posState.cart.length) {
+      return Promise.resolve(null);
+    }
+    var draftPayload;
+    try {
+      draftPayload = posBuildDraftPayload_();
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+    savePosLocalBackup_(draftPayload, reasonText);
+
+    // Avoid creating duplicate auto-saved drafts for the exact same cart
+    if (lastAutoSavedDraft_ && lastAutoSavedDraft_.fingerprint === fp && lastAutoSavedDraft_.draftNo) {
+      return Promise.resolve(lastAutoSavedDraft_);
+    }
+
+    var noteTag = 'Auto-saved after POS save did not finish in time';
+    draftPayload.notes = draftPayload.notes
+      ? (draftPayload.notes.indexOf(noteTag) === -1 ? (draftPayload.notes + ' | ' + noteTag) : draftPayload.notes)
+      : noteTag;
+
+    var savePromise;
+    if (posState.draftId && posState.draftVersion) {
+      savePromise = rawServerCall_('updateSalesDraft', [token, posState.draftId, posState.draftVersion, draftPayload], WRITE_TIMEOUT_MS)
+        .then(function (res) {
+          if (res && res.version) posState.draftVersion = res.version;
+          return { draftId: posState.draftId, draftNo: res.draftNo || posState.draftNo, version: res.version || posState.draftVersion, isExisting: true };
+        });
+    } else {
+      savePromise = rawServerCall_('saveSalesDraft', [token, draftPayload], WRITE_TIMEOUT_MS)
+        .then(function (res) {
+          var info = { draftId: res.draftId, draftNo: res.draftNo, version: res.version || 1, fingerprint: fp, isExisting: false };
+          lastAutoSavedDraft_ = info;
+          return info;
+        });
+    }
+
+    return savePromise.then(function (saved) {
+      clearPosLocalBackup_();
+      if (typeof posLoadRecentDrafts_ === 'function') {
+        try { posLoadRecentDrafts_(); } catch (e) {}
+      }
+      if (typeof reloadPage_ === 'function') {
+        try { reloadPage_('draftSales'); } catch (e) {}
+      }
+      return saved;
+    }).catch(function () {
+      // Server unreachable — keep localStorage backup and show banner
+      checkPosLocalRecoveryBanner_();
+      return null;
+    });
+  }
+
+  function cleanupAutoSavedDraftAfterSale_(token, fp) {
+    if (!lastAutoSavedDraft_ || lastAutoSavedDraft_.isExisting) return;
+    if (lastAutoSavedDraft_.fingerprint !== fp) return;
+    var d = lastAutoSavedDraft_;
+    lastAutoSavedDraft_ = null;
+    try {
+      rawServerCall_('deleteSalesDraft', [token, d.draftId, d.version, 'Auto-cleaned after POS sale completed'], 20000)
+        .then(function () {
+          if (typeof posLoadRecentDrafts_ === 'function') posLoadRecentDrafts_();
+        })
+        .catch(function () {});
+    } catch (e) {}
+  }
+
+  // =========================================================================
+  // 5. Wrap serverCall with timeout guard, retry, POS auto-draft, and sounds
+  // =========================================================================
+  var origServerCall_ = typeof window.serverCall === 'function' ? window.serverCall : null;
+  if (!origServerCall_) return;
+
+  function rawServerCall_(fnName, args, timeoutMs) {
+    var callPromise = origServerCall_.apply(null, [fnName].concat(args));
+    if (!timeoutMs || timeoutMs <= 0) return callPromise;
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(new Error(fnName + '() timed out after ' + Math.round(timeoutMs / 1000) + 's. Google Apps Script did not respond in time.'));
+      }, timeoutMs);
+      callPromise.then(function (res) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      }, function (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  function executePosCompleteSale_(args) {
+    var token = args[0];
+    var payload = args[1];
+    var fp = posPayloadFingerprint_(payload);
+    var opId = ensurePosSaleOperationId_(payload);
+
+    // Snapshot cart locally before touching network
+    if (typeof posBuildDraftPayload_ === 'function' && typeof posState !== 'undefined' && posState.cart && posState.cart.length) {
+      try { savePosLocalBackup_(posBuildDraftPayload_(), 'Pending POS checkout'); } catch (e) {}
+    }
+
+    var maxAttempts = 2; // 1 initial + 1 automatic retry if not committed
+    function attempt_(n) {
+      return rawServerCall_('completeSale', [token, payload], POS_SALE_TIMEOUT_MS).then(function (invoice) {
+        posLegacyAttemptFingerprint_ = '';
+        posLegacyAttemptOpId_ = '';
+        clearPosLocalBackup_();
+        cleanupAutoSavedDraftAfterSale_(token, fp);
+        playActionSound_('success');
+        if (typeof showToast === 'function' && invoice && invoice.invoiceId) {
+          showToast('Sale saved: ' + invoice.invoiceId, 'success');
+        }
+        return invoice;
+      }).catch(function (err) {
+        // Non-transient validation errors (missing phone, invalid price, closed session, etc.)
+        // should fail immediately with clear sound + toast without creating a draft.
+        if (!isTransientError_(err)) {
+          playActionSound_('error');
+          if (typeof showToast === 'function') {
+            showToast((err && err.message) || 'Sale could not be completed.', 'error');
+          }
+          throw err;
+        }
+
+        // Transient error / timeout: FIRST verify whether the server actually committed!
+        return rawServerCall_('findSaleByOperationId', [token, opId], 20000).catch(function () {
+          return { status: 'unknown' };
+        }).then(function (check) {
+          if (check && check.status === 'committed' && check.invoice) {
+            posLegacyAttemptFingerprint_ = '';
+            posLegacyAttemptOpId_ = '';
+            clearPosLocalBackup_();
+            cleanupAutoSavedDraftAfterSale_(token, fp);
+            playActionSound_('success');
+            if (typeof showToast === 'function') {
+              showToast('Sale confirmed & saved: ' + check.invoice.invoiceId, 'success');
+            }
+            return check.invoice;
+          }
+          if (check && check.status === 'needs_review') {
+            var reviewErr = new Error(check.message || 'Sale may have partially written. Check Sales Invoice before retrying.');
+            playActionSound_('error');
+            if (typeof showToast === 'function') showToast(reviewErr.message, 'error');
+            throw reviewErr;
+          }
+          // Server definitely has NOT written this sale yet — retry once automatically
+          if (n < maxAttempts) {
+            if (typeof showToast === 'function') {
+              origShowToast_('Server busy — retrying POS sale automatically...', 'info');
+            }
+            return delayMs_(2000).then(function () { return attempt_(n + 1); });
+          }
+
+          // Retries exhausted — automatically save the cart to Draft so operator never loses work
+          return autoSavePosToDraft_(token, (err && err.message) || 'POS timeout', fp).then(function (savedDraft) {
+            var finalMsg;
+            if (savedDraft && savedDraft.draftNo) {
+              finalMsg = 'POS sale did not finish in time. Saved safely as Draft ' + savedDraft.draftNo +
+                ' so you do not lose your work. You can retry Complete Sale or open it from Drafts.';
+            } else {
+              finalMsg = 'POS sale did not finish in time (' + ((err && err.message) || 'timeout') +
+                '). Your cart is backed up in this browser — retry when connection is ready.';
+            }
+            playActionSound_('error');
+            if (typeof showToast === 'function') showToast(finalMsg, 'error');
+            throw new Error(finalMsg);
+          });
+        });
+      });
+    }
+
+    return attempt_(1);
+  }
+
+  window.serverCall = function (fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+
+    if (fnName === 'completeSale') {
+      return executePosCompleteSale_(args);
+    }
+
+    var readOnly = isReadOnlyRpc_(fnName);
+    var hasOpId = !readOnly && payloadHasOperationId_(args);
+    var timeoutMs = readOnly ? 60000 : WRITE_TIMEOUT_MS;
+    var maxRetries = readOnly ? 2 : (hasOpId ? 2 : 1);
+
+    function runAttempt_(attempt) {
+      return rawServerCall_(fnName, args, timeoutMs).then(function (res) {
+        if (!readOnly && fnName !== 'login' && fnName !== 'logout') {
+          playActionSound_('success');
+        }
+        return res;
+      }).catch(function (err) {
+        var canRetry = false;
+        if (attempt <= maxRetries) {
+          if (readOnly && isTransientError_(err)) canRetry = true;
+          else if (hasOpId && isTransientError_(err)) canRetry = true;
+          else if (!readOnly && isLockBusyError_(err)) canRetry = true; // lock never acquired -> safe to retry
+        }
+        if (canRetry) {
+          var waitMs = attempt === 1 ? 1500 : 3000;
+          if (!readOnly && origShowToast_) {
+            origShowToast_('Server busy — retrying ' + fnName + ' automatically...', 'info');
+          }
+          return delayMs_(waitMs).then(function () { return runAttempt_(attempt + 1); });
+        }
+        if (!readOnly) {
+          playActionSound_('error');
+          if (typeof showToast === 'function') {
+            var msg = (err && err.message) ? err.message : 'Action failed. Please try again.';
+            showToast(msg, 'error');
+          }
+        }
+        throw err;
+      });
+    }
+
+    return runAttempt_(1);
+  };
+})();
+</script>
