@@ -238,12 +238,15 @@ function getCustomerInvoicesForReturn(token, customerId) {
       const returned = duplicateInvoiceId ? { amount: null, byProduct: {} } :
         (returnedByInvoice[invoiceId] || { amount: 0, byProduct: {} });
       const productIds = Object.keys(sold);
+      const returnableQty = duplicateInvoiceId ? 0 : productIds.reduce(function (sum, productId) {
+        return sum + Math.max(0, (sold[productId] || 0) - (returned.byProduct[productId] || 0));
+      }, 0);
+      const hasReturnedQty = !duplicateInvoiceId && productIds.some(function (productId) {
+        return (returned.byProduct[productId] || 0) > 0;
+      });
       let returnStatus = duplicateInvoiceId ? 'Integrity Error' : 'No Return';
-      if (!duplicateInvoiceId && productIds.length && returned.amount > 0) {
-        const fullyReturned = productIds.every(function (productId) {
-          return (returned.byProduct[productId] || 0) >= sold[productId];
-        });
-        returnStatus = fullyReturned ? 'Fully Returned' : 'Partially Returned';
+      if (!duplicateInvoiceId && productIds.length && (hasReturnedQty || returned.amount > 0)) {
+        returnStatus = returnableQty <= 0 ? 'Fully Returned' : 'Partially Returned';
       }
 
       const settlement = settlementState && typeof customerInvoiceSettlementSnapshotFromState_ === 'function'
@@ -264,8 +267,9 @@ function getCustomerInvoicesForReturn(token, customerId) {
         returnedAmount: returnedAmount,
         netSale: duplicateInvoiceId ? null : roundMoney_((Number(s['Grand Total']) || 0) - returnedAmount),
         returnStatus: returnStatus,
+        returnableQty: returnableQty,
         duplicateInvoiceId: duplicateInvoiceId,
-        selectable: !duplicateInvoiceId && returnStatus !== 'Fully Returned'
+        selectable: !duplicateInvoiceId && returnableQty > 0
       };
     }).sort(function (a, b) {
       return String(b.date + ' ' + b.time).localeCompare(String(a.date + ' ' + a.time));
@@ -401,9 +405,10 @@ function prepareSalesReturn_(payload, options) {
   const sale = opts.sale || findUniqueSalesRow_(payload.invoiceId);
   if (!sale || isDeleted_(sale)) throw new Error('Invoice not found or has been deleted.');
   if (String(sale['Payment Detail Version']) === '1') {
-    const originalPayments = readSalePaymentBreakdown_(sale,getAllRows_('SALE_PAYMENTS'));
-    assertSalePaymentBookEvidence_(sale['Invoice ID'],originalPayments,
-      getAllRows_('CASH_BOOK'),getAllRows_('BANK_BOOK'));
+    const originalPayments = readSalePaymentBreakdown_(sale, opts.salePaymentRows || getAllRows_('SALE_PAYMENTS'));
+    assertSalePaymentBookEvidence_(sale['Invoice ID'], originalPayments,
+      opts.cashBookRows || getAllRows_('CASH_BOOK'),
+      opts.bankBookRows || getAllRows_('BANK_BOOK'));
   }
   assertSalesReturnDateNotBeforeSale_(dateStr, sale);
 
@@ -812,19 +817,23 @@ function deriveSalesReturnBatchId_(firstReturnId) {
 /**
  * One operator action spanning several source invoices for the same customer.
  * Every child is still a normal native Sales Return; Batch ID is metadata only.
+ * Supports both legacy and Payment Detail Version 1 (including split-payment)
+ * invoices with payment book integrity verification and auditable batch
+ * idempotency via SALE_POSTING_JOURNAL.
  */
 function completeReturnBatch(token, payload) {
   const lock = LockService.getScriptLock();
   lock.waitLock(CONFIG.LOCK_TIMEOUT_MS);
   let batchId = '';
   const completedReturnIds = [];
+  let batchJournalIndex = -1;
+  let batchJournalStage = '';
   try {
     const actingUser = requirePermission_(token, 'returns', 'add');
-    requireActiveCashSession_();
 
     const invoiceReturns = payload && Array.isArray(payload.invoiceReturns) ? payload.invoiceReturns : [];
-    if (invoiceReturns.length < 2 || invoiceReturns.length > 20) {
-      throw new Error('Select between 2 and 20 invoices for a batch return.');
+    if (invoiceReturns.length < 2 || invoiceReturns.length > 50) {
+      throw new Error('Select between 2 and 50 invoices for a batch return.');
     }
     if (payload.refundMethod !== 'Cash' && payload.refundMethod !== 'Store Credit') {
       throw new Error('Choose a refund method.');
@@ -840,8 +849,71 @@ function completeReturnBatch(token, payload) {
       if (!child.items || !child.items.length) throw new Error(invoiceId + ': select at least one product to return.');
       lineCount += child.items.length;
     });
-    if (lineCount > 100) throw new Error('A batch return can contain at most 100 product lines.');
+    if (lineCount > 250) throw new Error('A batch return can contain at most 250 product lines.');
 
+    // Resolve idempotent replay BEFORE return-quantity validation: a
+    // successful first attempt has already consumed the available quantities.
+    const operationId = sanitizeInput_(payload && payload.operationId);
+    const useBatchJournal = !!operationId;
+    let batchHash = '';
+    let postingActor = '';
+    if (useBatchJournal) {
+      if (!/^[A-Za-z0-9_-]{12,100}$/.test(operationId)) {
+        throw new Error('A stable return batch operation ID is required.');
+      }
+      postingActor = String(actingUser['User ID'] || actorName_(actingUser));
+      batchHash = salePostingPayloadHash_({ operationType: 'ReturnBatch', payload: payload });
+      const prior = getAllRows_('SALE_POSTING_JOURNAL').filter(function (row) {
+        return String(row['Operation ID']) === operationId;
+      });
+      if (prior.length > 1) throw new Error('Duplicate return batch journal. Needs Review.');
+      if (prior.length) {
+        const journal = prior[0];
+        if (String(journal['Operation Type']) !== 'ReturnBatch' ||
+            String(journal['Actor']) !== postingActor) {
+          throw new Error('Conflicting return batch operation ID.');
+        }
+        if (salePostingJournalDecision_(journal, batchHash) !== 'replay') {
+          throw new Error('Return batch operation interrupted. Needs Review; do not repost.');
+        }
+        const committedBatchId = String(journal['Last Completed Stage'] || '');
+        const posted = getAllRows_('SALES_RETURN').filter(function (row) {
+          return String(row['Batch ID'] || '') === committedBatchId && !isDeleted_(row);
+        });
+        if (!committedBatchId || posted.length !== invoiceReturns.length) {
+          throw new Error('Committed return batch is missing or ambiguous. Needs Review.');
+        }
+        if (posted.some(function (row) { return (Number(row['Edit Version']) || 0) > 0; })) {
+          throw new Error('Original return batch has been corrected. Reload return history; do not replay the original request.');
+        }
+        const postedByInvoice = {};
+        posted.forEach(function (row) { postedByInvoice[String(row['Invoice ID'])] = row; });
+        const replayReturnIds = [];
+        const replayChildren = [];
+        let replayTotal = 0;
+        invoiceReturns.forEach(function (child) {
+          const invId = sanitizeInput_(child.invoiceId);
+          const row = postedByInvoice[invId];
+          if (!row) throw new Error('Committed return batch is missing invoice ' + invId + '. Needs Review.');
+          const amt = Number(row['Total Return Amount']) || 0;
+          replayReturnIds.push(row['Return ID']);
+          replayTotal = roundMoney_(replayTotal + amt);
+          replayChildren.push({
+            returnId: row['Return ID'],
+            invoiceId: invId,
+            totalReturnAmount: amt
+          });
+        });
+        return ok_({
+          batchId: committedBatchId,
+          returnIds: replayReturnIds,
+          totalReturnAmount: replayTotal,
+          childReturns: replayChildren
+        });
+      }
+    }
+
+    requireActiveCashSession_();
     const txDate = resolveTransactionDate_(token, 'returns', payload.date, payload.backdatedReason, 'Return');
 
     // Read once, index once. This keeps multi-invoice validation bounded and
@@ -861,6 +933,7 @@ function completeReturnBatch(token, payload) {
     const consumptionRows = getAllRows_('SALE_ITEM_LOTS');
     const stockLots = getAllRows_('STOCK_LOTS');
     const vendorSourcingRows = getAllRows_('VENDOR_SOURCING');
+    const bundleSnapshotRows = getAllRows_('SALE_BUNDLE_COMPONENTS');
     const lotsById = {};
     stockLots.forEach(function (row) { lotsById[row['Lot ID']] = row; });
     const customers = payload.refundMethod === 'Store Credit' ? getAllRows_('CUSTOMERS') : [];
@@ -875,9 +948,6 @@ function completeReturnBatch(token, payload) {
       }
       const sale = matches[0];
       if (!sale || isDeleted_(sale)) throw new Error(invoiceId + ': invoice not found or has been deleted.');
-      if (String(sale['Payment Detail Version']) === '1') {
-        throw new Error('Split-payment invoice returns must be submitted individually for auditable refund idempotency.');
-      }
       const customerId = sanitizeInput_(sale['Customer ID']);
       if (!customerId) {
         throw new Error('Multi-invoice returns require a customer account. Walk-in invoices must be returned one invoice at a time.');
@@ -886,6 +956,13 @@ function completeReturnBatch(token, payload) {
       if (customerId !== commonCustomerId) throw new Error('All selected invoices must belong to the same customer.');
       salesForChildren.push(sale);
     });
+
+    const hasVersionedSale = salesForChildren.some(function (sale) {
+      return String(sale['Payment Detail Version']) === '1';
+    });
+    const salePaymentRows = hasVersionedSale ? getAllRows_('SALE_PAYMENTS') : null;
+    const cashBookRows = hasVersionedSale ? getAllRows_('CASH_BOOK') : null;
+    const bankBookRows = hasVersionedSale ? getAllRows_('BANK_BOOK') : null;
 
     if (payload.refundMethod === 'Store Credit') {
       const customer = customers.filter(function (row) {
@@ -918,15 +995,37 @@ function completeReturnBatch(token, payload) {
         stockLots: stockLots,
         lotsById: lotsById,
         vendorSourcingRows: vendorSourcingRows,
+        bundleSnapshotRows: bundleSnapshotRows,
+        salePaymentRows: salePaymentRows,
+        cashBookRows: cashBookRows,
+        bankBookRows: bankBookRows,
         customers: customers,
         requireExistingCustomer: true
       });
     });
 
+    const now = new Date();
+    if (useBatchJournal) {
+      appendRow_('SALE_POSTING_JOURNAL', {
+        'Operation ID': operationId,
+        'Operation Type': 'ReturnBatch',
+        'Payload Hash': batchHash,
+        'Invoice ID': preparedChildren.map(function (p) { return p.invoiceId; }).join(','),
+        State: 'Writing',
+        'Last Completed Stage': 'Validated',
+        Actor: postingActor,
+        'Created At': now,
+        'Updated At': now,
+        Error: ''
+      });
+      batchJournalIndex = findRowIndex_('SALE_POSTING_JOURNAL', 'Operation ID', operationId);
+      if (batchJournalIndex < 2) throw new Error('Return batch journal reservation missing.');
+      batchJournalStage = 'Validated';
+    }
+
     // ID allocation happens only after every rejectable validation has passed.
     const returnIds = preparedChildren.map(function () { return generateId_('SALES_RETURN'); });
     batchId = deriveSalesReturnBatchId_(returnIds[0]);
-    const now = new Date();
     let runningDue = null;
     if (payload.refundMethod === 'Store Credit') {
       const customer = preparedChildren[0].creditCustomer;
@@ -939,6 +1038,7 @@ function completeReturnBatch(token, payload) {
       const commitOptions = {
         returnId: returnIds[idx],
         batchId: batchId,
+        operationId: operationId ? (operationId + ':' + prepared.invoiceId) : '',
         actingUser: actingUser,
         now: now
       };
@@ -956,6 +1056,15 @@ function completeReturnBatch(token, payload) {
       });
     });
 
+    if (batchJournalIndex >= 2) {
+      updateRowFields_('SALE_POSTING_JOURNAL', batchJournalIndex, {
+        State: 'Committed',
+        'Last Completed Stage': batchId,
+        'Updated At': new Date()
+      });
+      batchJournalStage = 'Committed';
+    }
+
     return ok_({
       batchId: batchId,
       returnIds: returnIds,
@@ -963,6 +1072,16 @@ function completeReturnBatch(token, payload) {
       childReturns: childResults
     });
   } catch (err) {
+    if (batchJournalIndex >= 2 && batchJournalStage !== 'Committed') {
+      try {
+        updateRowFields_('SALE_POSTING_JOURNAL', batchJournalIndex, {
+          State: 'Needs Review',
+          'Last Completed Stage': batchId ? (batchId + ':' + completedReturnIds.join(',')) : batchJournalStage,
+          'Updated At': new Date(),
+          Error: String(err && err.message || err)
+        });
+      } catch (journalError) { logError_('completeReturnBatchJournal', journalError); }
+    }
     let message = err.message;
     if (batchId) {
       message += ' Batch ' + batchId + ' write phase did not complete normally.';
@@ -1491,8 +1610,8 @@ function deleteSalesReturn(token, returnId, reason, operationId, expectedVersion
     if (journalIndex>=2 && stage!=='Committed') {
       try {
         updateRowFields_('SALE_POSTING_JOURNAL',journalIndex,{
-          State:'Needs Review','Last Completed Stage':stage,
-          'Updated At':new Date(),Error:String(err && err.message || err)
+          State:'Needs Review','Last Completed Stage':stage,'Updated At':new Date(),
+          Error:String(err && err.message || err)
         });
       } catch(journalError) {logError_('deleteSalesReturnJournal',journalError);}
     }

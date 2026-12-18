@@ -88,7 +88,7 @@
       <div id="rtBackdatedReasonRow" class="full" style="display:none;"><label>Reason for Backdating *</label><input id="rtBackdatedReason" type="text" placeholder="Why is this dated in the past?"></div>
     </div>
 
-    <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--color-border);">
+    <div id="rtExchangeSection" style="margin-top:16px; padding-top:12px; border-top:1px solid var(--color-border);">
       <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600;">
         <input type="checkbox" id="rtExchangeToggle" style="width:auto;">
         Exchange for Replacement Item(s) <span class="bn-hint" style="display:inline;">— বদলি মাল দিন</span>
@@ -312,8 +312,14 @@
       rtUpdateBatchSelectionBar_();
       return;
     }
+    var selectableInvoices = rtState.customerInvoices.filter(function (inv) {
+      return inv.selectable !== false && !inv.duplicateInvoiceId;
+    });
+    var allSelectableChecked = selectableInvoices.length > 0 && selectableInvoices.every(function (inv) {
+      return rtState.selectedInvoiceIds.indexOf(inv.invoiceId) !== -1;
+    });
     var table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Select</th><th>Invoice</th><th>Date</th><th class="num">Total</th><th class="num">Paid</th><th class="num">Due</th><th>Payment</th><th>Return</th><th></th></tr></thead>';
+    table.innerHTML = '<thead><tr><th><input type="checkbox" id="rtSelectAllInvoices" title="Select all invoices with returnable items" aria-label="Select all returnable invoices" ' + (allSelectableChecked ? 'checked ' : '') + (selectableInvoices.length ? '' : 'disabled ') + '></th><th>Invoice</th><th>Date</th><th class="num">Total</th><th class="num">Paid</th><th class="num">Due</th><th>Payment</th><th>Return</th><th></th></tr></thead>';
     var tbody = document.createElement('tbody');
     rtState.customerInvoices.forEach(function (inv) {
       var selected = rtState.selectedInvoiceIds.indexOf(inv.invoiceId) !== -1;
@@ -334,6 +340,15 @@
     });
     table.appendChild(tbody);
     box.appendChild(table);
+    var selectAllCb = table.querySelector('#rtSelectAllInvoices');
+    if (selectAllCb) {
+      selectAllCb.addEventListener('change', function () {
+        rtState.selectedInvoiceIds = selectAllCb.checked
+          ? selectableInvoices.map(function (inv) { return inv.invoiceId; })
+          : [];
+        rtRenderCustomerInvoices_();
+      });
+    }
     box.querySelectorAll('input[data-customer-invoice-select-id]').forEach(function (checkbox) {
       checkbox.addEventListener('change', function () { rtToggleCustomerInvoiceSelection_(checkbox.dataset.customerInvoiceSelectId, checkbox.checked); });
     });
@@ -378,8 +393,14 @@
     rtState.selectedInvoiceCustomerId = '';
     rtState.batchInvoices = [];
     rtState.batchMode = false;
+    rtState.exchangeItems = [];
     rtState.returnOperationId = '';
     rtState.returnAttemptFingerprint = '';
+    document.getElementById('rtExchangeSection').hidden = false;
+    document.getElementById('rtExchangeToggle').checked = false;
+    document.getElementById('rtExchangePanel').hidden = true;
+    document.getElementById('rtExTotalRow').hidden = true;
+    document.getElementById('rtExDiffRow').hidden = true;
     document.getElementById('rtSearchCard').hidden = false;
     document.getElementById('rtCompleteBtn').textContent = 'Complete Return';
     document.getElementById('rtSearchInput').value = '';
@@ -412,6 +433,7 @@
       rtState.returnAttemptFingerprint = '';
       rtState.invoice = inv;
       rtState.selectedInvoiceIds = [];
+      document.getElementById('rtExchangeSection').hidden = false;
       rtRenderInvoiceSummary_();
       rtRenderCart_();
       document.getElementById('rtInvoiceArea').hidden = false;
@@ -447,6 +469,7 @@
     document.getElementById('rtNote').value = detail.header['Notes'] || '';
     document.getElementById('rtDate').value = String(detail.header['Date'] || '').slice(0, 10);
     document.getElementById('rtEditReasonRow').hidden = false;
+    document.getElementById('rtExchangeSection').hidden = true;
     document.getElementById('rtSearchCard').hidden = true;
     document.getElementById('rtInvoiceArea').hidden = false;
     document.getElementById('rtCompleteBtn').textContent = 'Update Return';
@@ -470,6 +493,14 @@
       rtState.batchMode = true;
       rtState.invoice = null;
       rtState.batchInvoices = invoices;
+      rtState.returnOperationId = '';
+      rtState.returnAttemptFingerprint = '';
+      rtState.exchangeItems = [];
+      document.getElementById('rtExchangeToggle').checked = false;
+      document.getElementById('rtExchangePanel').hidden = true;
+      document.getElementById('rtExTotalRow').hidden = true;
+      document.getElementById('rtExDiffRow').hidden = true;
+      document.getElementById('rtExchangeSection').hidden = true;
       rtRenderInvoiceSummary_();
       rtRenderCart_();
       document.getElementById('rtInvoiceArea').hidden = false;
@@ -739,7 +770,13 @@
         loadingLabel: 'Completing...',
         trigger: document.getElementById('rtCompleteBtn')
       }, function () {
-        return withLoader(serverCall('completeReturnBatch', authToken, payload)).then(function (res) {
+        var batchFingerprint = JSON.stringify(payload);
+        if (rtState.returnAttemptFingerprint && rtState.returnAttemptFingerprint !== batchFingerprint) {
+          throw new Error('Previous refund request changed. Check the original return before retrying.');
+        }
+        rtState.returnAttemptFingerprint = batchFingerprint;
+        var batchSubmitPayload = Object.assign({}, payload, { operationId: rtReturnOperationId_() });
+        return withLoader(serverCall('completeReturnBatch', authToken, batchSubmitPayload)).then(function (res) {
           showToast('Batch ' + res.batchId + ' completed — ' + res.returnIds.length + ' returns, ' + formatMoney(res.totalReturnAmount), 'success');
           rtReset_();
         });
