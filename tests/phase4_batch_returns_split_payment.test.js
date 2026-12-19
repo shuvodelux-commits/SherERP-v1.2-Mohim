@@ -7,9 +7,10 @@ const { createGasEnvironment, mustOk } = require('./helpers/gasHarness');
 test('Multi-invoice batch return supports Payment Detail Version 1 (split, single-method, Due) and legacy invoices with auditable idempotency', () => {
   const { ctx, token, advanceSeconds } = createGasEnvironment({ nowIso: '2026-11-15T10:00:00+06:00' });
   mustOk(ctx.startCashSession(token, 10000, 'Open'));
+  ctx.setSetting_('POS Multi Payment Enabled', 'true');
 
   const bank = mustOk(ctx.addBankAccount(token, {
-    accountName: 'City Bank Main',
+    name: 'City Bank Main',
     accountType: 'Bank',
     openingBalance: 5000
   }));
@@ -107,7 +108,7 @@ test('Multi-invoice batch return supports Payment Detail Version 1 (split, singl
 
   // Idempotent replay with exact same operationId returns same batch without duplicating rows
   const replayRes = mustOk(ctx.completeReturnBatch(token, batchPayload));
-  assert.deepEqual(replayRes, batchRes);
+  assert.equal(JSON.stringify(replayRes), JSON.stringify(batchRes));
   assert.equal(ctx.activeRows_('SALES_RETURN').length, 3);
   assert.equal(ctx.getAllRows_('PRODUCTS').find(p => p['Product ID'] === prod.id)['Current Stock'], 18);
 
@@ -155,6 +156,7 @@ test('Multi-invoice batch return supports Payment Detail Version 1 (split, singl
 test('Multi-invoice batch return validates all invoices atomically before writing any child return', () => {
   const { ctx, token, advanceSeconds } = createGasEnvironment({ nowIso: '2026-11-15T10:00:00+06:00' });
   mustOk(ctx.startCashSession(token, 10000, 'Open'));
+  ctx.setSetting_('POS Multi Payment Enabled', 'true');
   const cust = mustOk(ctx.addCustomerChecked(token, { name: 'Atomic Cust', phone: '01788880002', openingBalance: 0 }));
   const prod = mustOk(ctx.addProduct(token, { name: 'Elbow Joint', purchasePrice: 50, sellingPrice: 100, stock: 10, minStock: 1 }));
 
