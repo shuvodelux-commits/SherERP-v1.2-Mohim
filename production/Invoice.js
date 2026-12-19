@@ -20,6 +20,8 @@
  * ---------------------------------------------------------------------
  */
 
+var INVOICE_LOGO_MEM_CACHE_ = {};
+
 function buildInvoiceShopPayload_(settings) {
   settings = settings || getSettingsMap_();
   return {
@@ -33,7 +35,7 @@ function buildInvoiceShopPayload_(settings) {
     phone1: settings['Phone 1'] || '',
     phone2: settings['Phone 2'] || '',
     phone: settings['Phone 1'] || settings['Phone'] || '',
-    logoDataUri: resolveInvoiceLogoDataUri_(),
+    logoDataUri: resolveInvoiceLogoDataUri_(settings),
     showBismillah: isSettingEnabled_(settings['Invoice Show Bismillah'], true),
     bismillahText: settings['Invoice Bismillah Text'] || '',
     showSignature: isSettingEnabled_(settings['Invoice Show Signature'], true),
@@ -140,18 +142,33 @@ function buildInvoicePayload_(invoiceId) {
 /**
  * Resolves the Drive file ID stored in the 'Invoice Logo' setting into an
  * embeddable data: URI, or '' if no logo is set / the file is missing.
- * Fetching the blob and inlining it here — rather than pointing <img> at a
- * Drive URL — means the invoice never depends on the file's Drive sharing
- * settings and works identically in the on-screen preview, window.print(),
- * and the canvas-drawn JPG (which can draw a data: image without tainting).
+ * Cached in memory and ScriptCache (6 hours) so completeSale() does not pay
+ * a slow DriveApp network round trip on every POS checkout.
  */
-function resolveInvoiceLogoDataUri_() {
-  const fileId = getSettingsMap_()['Invoice Logo'];
+function resolveInvoiceLogoDataUri_(settings) {
+  const fileId = sanitizeInput_((settings || getSettingsMap_())['Invoice Logo']);
   if (!fileId) return '';
+  if (Object.prototype.hasOwnProperty.call(INVOICE_LOGO_MEM_CACHE_, fileId)) {
+    return INVOICE_LOGO_MEM_CACHE_[fileId];
+  }
+  const cacheKey = 'invoice:logo:v1:' + fileId;
+  try {
+    const cached = CacheService.getScriptCache().get(cacheKey);
+    if (cached !== null && cached !== undefined) {
+      INVOICE_LOGO_MEM_CACHE_[fileId] = cached;
+      return cached;
+    }
+  } catch (e) { /* fall through to Drive fetch */ }
   try {
     const blob = DriveApp.getFileById(fileId).getBlob();
-    return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    const uri = 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    INVOICE_LOGO_MEM_CACHE_[fileId] = uri;
+    if (uri.length <= 90000) {
+      try { CacheService.getScriptCache().put(cacheKey, uri, 21600); } catch (e) {}
+    }
+    return uri;
   } catch (e) {
+    INVOICE_LOGO_MEM_CACHE_[fileId] = '';
     return '';
   }
 }

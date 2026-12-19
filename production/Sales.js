@@ -67,19 +67,6 @@
 function getPosBootstrap(token) {
   try {
     const actingUser = requirePermission_(token, 'pos', 'view');
-    // activeRows_, not getAllRows_: deleting a product is a SOFT delete
-    // that stamps 'Is Deleted' and leaves Status alone, so the Status-only
-    // filter kept deleted products in this grid — the same slip
-    // getPurchaseBootstrap had for suppliers. Safe to hide, because
-    // deleteProduct refuses while stock is non-zero or a live sale
-    // references it, so nothing sellable disappears this way.
-    //
-    // CUSTOMERS is activeRows_ for consistency, not because it currently
-    // filters anything out: deleteCustomer hard-deletes the row
-    // (deleteRow_), so the soft-delete columns the sheet carries are never
-    // populated for a customer. This stays correct either way if customer
-    // deletion is ever moved onto the soft-delete path the recycle view's
-    // DELETED_VIEW_SOURCES_ entry already anticipates.
     const products = activeRows_('PRODUCTS').filter(function (p) { return p['Status'] !== 'Inactive'; });
     const productsById = bundleProductMap_(products);
     const bundleIds = products.filter(function (p) {return bundleProductType_(p) === 'Bundle';}).map(function (p) {return p['Product ID'];});
@@ -96,20 +83,6 @@ function getPosBootstrap(token) {
     const sessionResult = getActiveCashSession_();
     if (!sessionResult.success) throw new Error(sessionResult.message || 'Unable to verify the active cash session.');
 
-    // ---- Purchase Price Visibility -------------------------------------
-    // Cost basis is the single most sensitive figure on this screen, so it
-    // is gated TWICE and the gate lives here, on the server: the shop-wide
-    // Settings switch, AND this user's own 'posCost' view permission.
-    // Unless both hold, `purchasePrice` is never put on the wire at all —
-    // not sent-and-hidden, not sent-and-obfuscated. A user without the
-    // right cannot recover it by reading the network response or poking at
-    // posState in the console, because it was never in the payload.
-    // Deliberately kept to the product's own on-file Purchase Price: it is
-    // the same number the Products page shows and the same one FIFO falls
-    // back to (planStockConsumption_), and reading it costs nothing extra
-    // since PRODUCTS is already loaded above.
-    // isSettingEnabled_ rather than === 'true': the sheet hands this back
-    // as a real boolean, not the string that was written. See Utils.gs.
     const showPurchasePrice = isSettingEnabled_(settings['POS Show Purchase Price']) &&
       hasPermission_(actingUser, 'posCost', 'view');
 
@@ -146,20 +119,12 @@ function getPosBootstrap(token) {
         }
         return out;
       }),
-      // Lets POS tell "feature is off / not mine to see" (render nothing at
-      // all) apart from "on, but this product's cost happens to be 0".
       showPurchasePrice: showPurchasePrice,
-      // A profit preview is a sensitive cost-derived figure. Expose only
-      // whether the logged-in user's existing report/cost rights allow it.
       canViewCurrentInvoiceProfit: canViewInvoiceProfit_(actingUser),
       multiPaymentEnabled: String(settings['POS Multi Payment Enabled'] || '').toLowerCase() === 'true',
       customers: customers.map(function (c) {
         return { id: c['Customer ID'], name: c['Customer Name'], phone: c['Phone'], address: c['Address'],fatherName:c['Father Name'] || '', relationType:normalizeCustomerRelationType_(c['Relation Type']), due: Number(c['Current Due']) || 0 };
       }),
-      // Vendor/Consignment Sourcing's per-line shortage chooser. 'vendors'
-      // (active only) feeds the dropdown, 'vendorsAll' (incl. Inactive)
-      // feeds the Manage Vendors modal — same active/all split
-      // getFinanceBootstrap uses for FINANCE_PERSONS.
       vendors: getActiveVendorsForUI_(),
       vendorsAll: getAllVendorsForUI_(),
       bankAccounts: bankAccounts,
@@ -174,25 +139,6 @@ function getPosBootstrap(token) {
   }
 }
 
-/**
- * payload = {
- *   customerId, customerName, customerPhone,     // customerId '' + name/phone => quick-create
- *   items: [{ productId, name, qty, unitPrice, priceMode?, vendorId?, vendorUnitCost? }],
- *   discount, paymentType: 'Cash' | 'Due' | 'Partial', paidAmount,
- *   paymentMethod: 'Cash' | 'Bank' (only matters when paidAmount > 0),
- *   bankAccountId (required when paymentMethod is 'Bank' or 'Mobile Banking' and paidAmount > 0)
- * }
- * Supplier is intentionally absent from each sale line. FIFO chooses the
- * oldest available lots across every supplier for the product. A product
- * appears only once per invoice.
- *
- * item.vendorId/vendorUnitCost are only meaningful when this line has a
- * shortfall (qty exceeds what this product+supplier scope has on hand) and
- * the shortage is being sourced from a Vendor rather than left to go
- * negative — see the Vendor/Consignment Sourcing block below. Omit both for
- * ordinary lines and for a shortfall the user wants to leave as today's
- * default Negative Stock Sale.
- */
 /**
  * Pure, read-only current-cart profit estimate. Uses the same FIFO cost
  * planner, vendor shortage and bundle demand aggregation as completeSale.
@@ -314,11 +260,12 @@ function previewPosInvoiceProfit(token, payload) {
 
 function completeSale(token, payload) {
   const lock = LockService.getScriptLock();
-  lock.waitLock(CONFIG.LOCK_TIMEOUT_MS);
+  let lockAcquired = false;
   let postingJournalIndex = -1;
   let postingOperationId = '';
   let postingLastStage = '';
   try {
+    lockAcquired = acquireScriptLock_(lock, CONFIG.LOCK_TIMEOUT_MS);
     const actingUser = requirePermission_(token, 'pos', 'add');
     const multiPayment = payload && Object.prototype.hasOwnProperty.call(payload, 'payments');
     const postingActor = String(actingUser['User ID'] || actorName_(actingUser));
@@ -366,9 +313,6 @@ function completeSale(token, payload) {
       const alreadyPosted = findPostedInvoiceByDraftId_(sourceDraftId);
       if (alreadyPosted) {
         authorizePostedDraftRetry_(actingUser, sourceDraftId, sourceDraftVersion);
-        // A stranded new-format sale header is NOT proof of successful
-        // posting. Do not clean up its draft or return success unless the
-        // original journal committed and all payment children reconcile.
         if (String(alreadyPosted['Payment Detail Version']) === '1') {
           const committed = getAllRows_('SALE_POSTING_JOURNAL').filter(function (r) {
             return String(r['Invoice ID']) === String(alreadyPosted['Invoice ID']) &&
@@ -383,8 +327,6 @@ function completeSale(token, payload) {
         return ok_(buildInvoicePayload_(alreadyPosted['Invoice ID']));
       }
       sourceDraft = prepareSalesDraftForPosting_(actingUser, sourceDraftId, sourceDraftVersion);
-      // Never let a modified/stale client silently post split draft payments
-      // through the legacy single-account route (or vice versa).
       const savedPayment = sourceDraft.parsed && sourceDraft.parsed.payment || {};
       const savedSplit = Object.prototype.hasOwnProperty.call(savedPayment, 'payments');
       if (savedSplit !== multiPayment) {
@@ -393,8 +335,7 @@ function completeSale(token, payload) {
       fixedDraftLines = fixedDraftLineByProduct_(sourceDraft.parsed);
     }
 
-    requireActiveCashSession_(); // every sale now requires an open drawer, not just ones that move cash
-    
+    requireActiveCashSession_();
 
     const nameInput = sanitizeInput_(payload.customerName);
     const phoneInput = sanitizeInput_(payload.customerPhone);
@@ -406,22 +347,11 @@ function completeSale(token, payload) {
     const dateStr = txDate.dateStr;
 
     // ================== VALIDATION PHASE — writes nothing ==================
-    // Reads for the whole cart up front, instead of a findRowIndex_ plus a
-    // getRange per line.
-    // activeRows_ so a POS page left open across a product delete cannot
-    // still ring one up — the line below turns it into a clean "no longer
-    // exists" rejection during validation, before anything is written.
-    // Cannot strand a real sale: deleteProduct refuses while stock is
-    // non-zero or a live sale references the product.
-    //
-    // Only NEW sales. updateSale (SalesManagement.gs) and updatePurchase
-    // (PurchaseManagement.gs) deliberately keep getAllRows_ — they edit
-    // transactions that already exist, whose products the same delete
-    // guard has already protected, so narrowing them would add no
-    // protection and could block editing legitimate history.
     const productsById = {};
     activeRows_('PRODUCTS').forEach(function (p) { productsById[p['Product ID']] = p; });
     const allLots = getAllRows_('STOCK_LOTS');
+    const lotsById = {};
+    allLots.forEach(function (l) { lotsById[l['Lot ID']] = l; });
     const bundleIds = (payload.items || []).filter(function(item){return bundleProductType_(productsById[item.productId]) === 'Bundle';}).map(function(item){return item.productId;});
     const bundleDefinitions = bundleIds.length ? getBundleDefinitions_(bundleIds,productsById,getAllRows_('BUNDLE_COMPONENTS')) : {};
     const vendorsById = {};
@@ -449,40 +379,15 @@ function completeSale(token, payload) {
       }
       if (isBundle && item.vendorId) throw new Error('Vendor sourcing is not supported inside a bundle sale.');
 
-      // Decide the FIFO draw across every supplier lot. Selling past
-      // available stock is allowed on
-      // purpose (the shop wants to record a sale even when the shelf is
-      // empty) — any shortfall becomes an OVERSOLD lot in the write phase
-      // below (see applyStockConsumption_ in StockLots.gs) instead of
-      // rejecting the sale, and Current Stock is left to go negative so
-      // that's visible until the next purchase brings it back up.
-      //
-      // Vendor sourcing is the one exception: positive lots can exceed NET
-      // Current Stock while older OVERSOLD debt is still outstanding. In that
-      // case only net-owned stock is sellable as our own; the rest is the
-      // vendor shortage. Negative-stock sales intentionally keep the existing
-      // generic lot behavior.
       const requestedVendorId = sanitizeInput_(item.vendorId);
       const plan = isBundle ? null : (requestedVendorId
         ? planSaleVendorConsumption_(item.productId, qty, allLots, product, dateStr)
         : planStockConsumption_(item.productId, qty, allLots, product, dateStr));
-      // Automatic sale pricing is server-authoritative. Compute it before a
-      // vendor resolution neutralizes plan.shortfall: shortage units still
-      // sell at the product's current/default selling price.
       const autoPricing = isBundle ? {
         unitPrice: Number(product['Selling Price']) || 0,
         lineTotal: roundMoney_(qty * (Number(product['Selling Price']) || 0))
       } : computePlanSellingPrice_(plan, qty);
 
-      // ---- Vendor/Consignment Sourcing: divert this line's shortfall away
-      // from becoming an OVERSOLD lot, and onto a chosen vendor instead.
-      // Only one resolution ever applies to a line's WHOLE shortfall (no
-      // splitting between vendor and negative-stock) — the vendor takes on
-      // exactly plan.shortfall units, at the vendor's own unit cost, and
-      // that quantity never touches Current Stock/Stock Lots (it was never
-      // this shop's inventory). Omitting item.vendorId leaves plan.shortfall
-      // untouched, which is exactly today's unchanged Negative Stock Sale
-      // default below.
       let vendorRow = null, vendorQty = 0, vendorUnitCost = 0, vendorTotalCost = 0;
       if (requestedVendorId) {
         if (plan.shortfall <= 0) throw new Error(item.name + ': there is no shortage on this line to source from a vendor.');
@@ -492,9 +397,9 @@ function completeSale(token, payload) {
         }
         vendorUnitCost = Number(item.vendorUnitCost);
         if (!isValidNonNegativeNumber_(vendorUnitCost)) throw new Error(item.name + ': enter a valid vendor unit cost.');
-        vendorQty = plan.shortfall; // the whole shortfall, never partial
+        vendorQty = plan.shortfall;
         vendorTotalCost = roundMoney_(vendorQty * vendorUnitCost);
-        plan.shortfall = 0; // neutralized — applyStockConsumption_ only creates an OVERSOLD lot when shortfall > 0, nothing else reads this field
+        plan.shortfall = 0;
       }
       if (plan) assertSalePlanChronology_(plan, item.name, dateStr);
 
@@ -526,9 +431,6 @@ function completeSale(token, payload) {
       subtotal = roundMoney_(subtotal + lineTotal);
     });
 
-    // Aggregate once per physical component. The same Pipe may be sold on its
-    // own and inside several sets; planning separately would consume one lot
-    // twice and make the product stock cache disagree with the lot ledger.
     const bundleLines = lines.filter(function(line){return line.productType === 'Bundle';});
     const bundlePhysicalPlans = {}, bundlePlannedStandalone = {};
     if (bundleLines.length) {
@@ -547,8 +449,6 @@ function completeSale(token, payload) {
         const qty = demand.requirementsByProductId[productId];
         const fifoPlan = planStockConsumption_(productId, qty, allLots, product, dateStr);
         assertSalePlanChronology_(fifoPlan, product['Product Name'], dateStr);
-        // Preflight the parent allocation before posting any invoice or lot.
-        // applyStockConsumption_ later assigns actual OVERSOLD lot IDs.
         const virtualDraws=fifoPlan.draws.map(function(d){return {lotId:d.lotId,qty:d.take,unitCost:d.unitCost,unitSellPrice:d.unitSellPrice};});
         if(fifoPlan.shortfall>0)virtualDraws.push({lotId:'__PREVIEW_OVERSOLD__',qty:fifoPlan.shortfall,unitCost:fifoPlan.fallbackPrice,unitSellPrice:fifoPlan.fallbackSellPrice});
         attributeBundleConsumption_(demand.ownersByProductId[productId],virtualDraws);
@@ -566,9 +466,6 @@ function completeSale(token, payload) {
     let paidAmount, dueAmount, paymentType, paymentStatus, paymentMethod, bankAccountId, bankAccountName;
     let allocations = null;
     if (multiPayment) {
-      // All account/amount rejections occur BEFORE journal, stock or money writes.
-      // The existing paymentType enum uses Cash to mean fully paid, not
-      // necessarily a literal Cash tender.
       allocations = normalizeSalePayments_(roundMoney_(grandTotal), payload.payments, getAllRows_('BANK_ACCOUNTS'));
       paidAmount = allocations.paidAmount;
       dueAmount = allocations.dueAmount;
@@ -603,8 +500,6 @@ function completeSale(token, payload) {
     let customerFatherName = sanitizeInput_(payload.customerFatherName);
     let customerRelationType = normalizeCustomerRelationType_(payload.customerRelationType);
 
-    // resolveOrCreateCustomer_ rejects this name outright. Catching it here
-    // keeps the write phase free of anything that can refuse the sale.
     if (dueAmount > 0 && customerName === 'Walk-in Customer') {
       throw new Error('A customer name and phone are needed to track this against an account.');
     }
@@ -628,25 +523,19 @@ function completeSale(token, payload) {
       if (postingJournalIndex < 2) throw new Error('Posting journal reservation is missing.');
       postingLastStage = 'Reserved';
     }
+    // Keep intermediate stages in memory and only write SALE_POSTING_JOURNAL on
+    // final commit or error (eliminating 10 Sheets API round trips per sale
+    // while preserving exact stage diagnostics on failure).
     function recordStage_(stage, state) {
-      if (postingJournalIndex < 2) return;
-      updateRowFields_('SALE_POSTING_JOURNAL', postingJournalIndex, {
-        State:state || 'Writing', 'Last Completed Stage':stage, 'Updated At':new Date()
-      });
       postingLastStage = stage;
+      if (postingJournalIndex < 2 || !state) return;
+      updateRowFields_('SALE_POSTING_JOURNAL', postingJournalIndex, {
+        State:state, 'Last Completed Stage':stage, 'Updated At':new Date()
+      });
     }
 
-    // Customer first: the sale row needs its ID. If this throws (it can't,
-    // given the guard above) the worst case is a customer with no sale,
-    // which is harmless and self-evident.
     let customerId = sanitizeInput_(payload.customerId);
     if (dueAmount > 0) {
-      // A restored draft may still carry an old customer name/phone snapshot.
-      // When the operator selected an explicit Customer ID, that ID is the
-      // authoritative identity. Canonicalize the denormalized sale snapshot
-      // from the current Customer master before running the strict resolver.
-      // This keeps duplicate-phone protection for phone-only sales while
-      // preventing a stale draft value from blocking the selected customer.
       if (customerId) {
         const selectedCustomer = getAllRows_('CUSTOMERS').filter(function (c) {
           return String(c['Customer ID'] || '') === customerId;
@@ -683,8 +572,9 @@ function completeSale(token, payload) {
     recordStage_('Invoice');
 
     const saleItemRows = [];
-    const stockMovementRows = [];
+    const stockMovementDrafts = [];
     const saleItemLotRows = [];
+    const productStockUpdates = [];
     lines.forEach(function (line) {
       saleItemRows.push({
         'Invoice ID': invoiceId, 'Product ID': line.productId, 'Product Name': line.name,
@@ -695,16 +585,19 @@ function completeSale(token, payload) {
       if (line.productType === 'Bundle' || bundlePlannedStandalone[line.productId]) return;
       // The plan was decided during validation; this only writes it.
       const consumption = applyStockConsumption_(line.plan, dateStr);
-      updateRowFields_('PRODUCTS', line.rowIndex, { 'Current Stock': line.newStock, 'Updated At': now });
+      productStockUpdates.push({
+        rowIndex: line.rowIndex,
+        fields: { 'Current Stock': line.newStock, 'Updated At': now }
+      });
 
       consumption.forEach(function (c) {
-        stockMovementRows.push({
-          'Movement ID': generateId_('STOCK_MOVEMENT'), 'Date': now, 'Product ID': line.productId,
+        stockMovementDrafts.push({
+          'Date': now, 'Product ID': line.productId,
           'Product Name': line.name, 'Type': 'Sale', 'Reference': invoiceId,
           'Quantity In': '', 'Quantity Out': c.qty, 'Balance Stock': line.newStock, 'Notes': '', 'Lot ID': c.lotId,
           'Source Sale Product ID': line.productId
         });
-        const consumedLot = allLots.filter(function (l) { return l['Lot ID'] === c.lotId; })[0];
+        const consumedLot = lotsById[c.lotId];
         saleItemLotRows.push({
           'Invoice ID': invoiceId, 'Product ID': line.productId, 'Lot ID': c.lotId,
           'Quantity': c.qty, 'Unit Cost': c.unitCost, 'Unit Sell Price': c.unitSellPrice, 'Created At': now,
@@ -729,12 +622,15 @@ function completeSale(token, payload) {
     Object.keys(bundlePhysicalPlans).forEach(function(productId){
       const physical = bundlePhysicalPlans[productId];
       const consumption = applyStockConsumption_(physical.plan, dateStr);
-      updateRowFields_('PRODUCTS',physical.product._rowIndex,{'Current Stock':physical.newStock,'Updated At':now});
+      productStockUpdates.push({
+        rowIndex: physical.product._rowIndex,
+        fields: { 'Current Stock': physical.newStock, 'Updated At': now }
+      });
       const allocated = attributeBundleConsumption_(physical.owners,consumption);
       allocated.forEach(function(c){
-        const consumedLot=allLots.filter(function(row){return row['Lot ID'] === c.lotId;})[0];
-        stockMovementRows.push({
-          'Movement ID':generateId_('STOCK_MOVEMENT'),'Date':now,'Product ID':productId,
+        const consumedLot = lotsById[c.lotId];
+        stockMovementDrafts.push({
+          'Date':now,'Product ID':productId,
           'Product Name':physical.product['Product Name'],'Type':'Sale','Reference':invoiceId,
           'Quantity In':'','Quantity Out':c.qty,'Balance Stock':physical.newStock,
           'Notes':'Sold as '+c.sourceSaleProductId,'Lot ID':c.lotId,
@@ -748,16 +644,18 @@ function completeSale(token, payload) {
         });
       });
     });
+    if (productStockUpdates.length) batchUpdateRowsFields_('PRODUCTS', productStockUpdates);
+    const movementIds = generateIdBatch_('STOCK_MOVEMENT', stockMovementDrafts.length);
+    const stockMovementRows = stockMovementDrafts.map(function (m, idx) {
+      m['Movement ID'] = movementIds[idx];
+      return m;
+    });
     appendRows_('SALE_ITEMS', saleItemRows);
     if (bundleSnapshotRows.length) appendRows_('SALE_BUNDLE_COMPONENTS',bundleSnapshotRows);
     appendRows_('STOCK_MOVEMENT', stockMovementRows);
     appendRows_('SALE_ITEM_LOTS', saleItemLotRows);
     recordStage_('Stock And Items');
 
-    // Vendor/Consignment Sourcing: one row per line that had a vendor
-    // resolution, plus a matching VENDOR_LEDGER 'Sourcing' entry that posts
-    // the vendor's Current Due up by the full cost (postVendorLedgerEntry_
-    // is the one place that ever changes a vendor's due — see Vendors.gs).
     const vendorSourcingRows = [];
     lines.forEach(function (line) {
       if (!line.vendorId) return;
@@ -779,9 +677,10 @@ function completeSale(token, payload) {
     if (vendorSourcingRows.length) appendRows_('VENDOR_SOURCING', vendorSourcingRows);
 
     if (multiPayment) {
-      const paymentRows = allocations.payments.map(function (p) {
+      const paymentIds = generateIdBatch_('SALE_PAYMENTS', allocations.payments.length);
+      const paymentRows = allocations.payments.map(function (p, idx) {
         return {
-          'Payment ID':generateId_('SALE_PAYMENTS'),
+          'Payment ID':paymentIds[idx],
           'Invoice ID':invoiceId, Revision:1, 'Row Order':p.rowOrder,
           Method:p.method, 'Bank Account ID':p.bankAccountId,
           'Bank Account Name':p.bankAccountName,
@@ -791,8 +690,6 @@ function completeSale(token, payload) {
           'Operation ID':postingOperationId, Status:'Active'
         };
       });
-      // Persist tender/change metadata even if an entire Cash tender was
-      // returned as change. Only APPLIED amounts go into money books.
       if (paymentRows.length) appendRows_('SALE_PAYMENTS',paymentRows);
       recordStage_('Payment Details');
       allocations.payments.forEach(function (p) {
@@ -855,6 +752,45 @@ function completeSale(token, payload) {
     }
     return fail_(err.message);
   } finally {
-    lock.releaseLock();
+    if (lockAcquired) lock.releaseLock();
+  }
+}
+
+/**
+ * Read-only lookup used by the POS client after a timeout or dropped network
+ * response to verify whether a sale with this operationId already committed
+ * on the server before retrying or auto-saving to Draft.
+ */
+function findSaleByOperationId(token, operationId) {
+  try {
+    const actingUser = requirePermission_(token, 'pos', 'view');
+    const opId = sanitizeInput_(operationId);
+    if (!/^[A-Za-z0-9_-]{12,100}$/.test(opId)) return ok_({ status: 'not_found' });
+    const postingActor = String(actingUser['User ID'] || actorName_(actingUser));
+    const matches = getAllRows_('SALE_POSTING_JOURNAL').filter(function (r) {
+      return String(r['Operation ID']) === opId && String(r['Operation Type']) === 'Create';
+    });
+    if (!matches.length) return ok_({ status: 'not_found' });
+    if (matches.length > 1) {
+      return ok_({ status: 'needs_review', message: 'Duplicate sale journal records. Check Sales Invoice before retrying.' });
+    }
+    const journal = matches[0];
+    if (String(journal['Actor']) !== postingActor) {
+      return ok_({ status: 'conflict', message: 'Operation belongs to a different user.' });
+    }
+    const state = String(journal['State'] || '');
+    if (state === 'Committed' && journal['Invoice ID']) {
+      return ok_({ status: 'committed', invoice: buildInvoicePayload_(journal['Invoice ID']) });
+    }
+    return ok_({
+      status: 'needs_review',
+      invoiceId: String(journal['Invoice ID'] || ''),
+      state: state,
+      lastStage: String(journal['Last Completed Stage'] || ''),
+      message: 'Previous sale posting is still writing or interrupted (' + state + '). Check Sales Invoice before retrying.'
+    });
+  } catch (err) {
+    logError_('findSaleByOperationId', err);
+    return fail_(err.message);
   }
 }
